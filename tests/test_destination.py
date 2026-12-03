@@ -190,6 +190,69 @@ class RuleService(unittest.TestCase):
         self.assertIn("条目数一致", changed[0]["kernel"])
         self.assertEqual(ctx.dest.pending(), [])
 
+    def test_failed_commit_rechecked_until_live(self):
+        ctx = self.fx.ctx(); cr.promote(ctx, {"proxy": ["new.example.com"]})
+        self.srv.deploy = "failed"
+        self.assertEqual([r["state"] for r in ctx.dest.settle()], ["failed"])
+        self.srv.deploy = "live"                                                   # 后面的部署把它带上线了
+        self.assertFalse(ctx.dest.due())                                           # 还没到复查的时间
+        self.assertEqual(ctx.dest.settle(), [])
+        cr._dest_checked.clear()
+        self.assertTrue(ctx.dest.due())
+        with FakeCore({"common-proxy": 2}, {}):
+            self.assertEqual([r["state"] for r in ctx.dest.settle()], ["live"])
+
+    def age(self, ctx, seconds):
+        def apply(d):
+            for r in d["submitted"]: r["time"] -= seconds
+        ctx.dest.update(apply)
+
+    def test_old_live_records_pruned_without_new_commit(self):
+        ctx = self.fx.ctx(); cr.promote(ctx, {"proxy": ["new.example.com"]})
+        self.srv.deploy = "live"
+        with FakeCore({"common-proxy": 2}, {}): ctx.dest.settle()
+        self.assertFalse(ctx.dest.due())
+        self.age(ctx, cr.DEST_KEEP)
+        self.assertTrue(ctx.dest.due())
+        self.assertEqual(ctx.dest.settle(), [])
+        self.assertEqual(ctx.dest.load()["submitted"], [])
+
+    def test_old_unpublished_records_kept(self):
+        ctx = self.fx.ctx(); cr.promote(ctx, {"proxy": ["new.example.com"]})
+        self.age(ctx, cr.DEST_KEEP * 3)                                            # 服务端一直说 pending
+        self.assertEqual([r["state"] for r in ctx.dest.settle()], ["timeout"])
+        cr._dest_checked.clear()
+        ctx.dest.settle()
+        self.assertEqual([r["state"] for r in ctx.dest.load()["submitted"]], ["timeout"])
+
+    def test_old_pending_checked_before_giving_up(self):
+        ctx = self.fx.ctx(); cr.promote(ctx, {"proxy": ["new.example.com"]})
+        self.age(ctx, cr.DEST_GIVE_UP + 1)                                         # 比如电脑睡了一阵
+        self.srv.deploy = "live"
+        with FakeCore({"common-proxy": 2}, {}):
+            self.assertEqual([r["state"] for r in ctx.dest.settle()], ["live"])
+
+    def test_record_write_failure_does_not_abort_promote(self):
+        ctx = self.fx.ctx(); self.add_pending(ctx, "new.example.com")
+        ctx.dest.snapshot()
+        def fail(fn): raise PermissionError(5, "Access is denied")
+        ctx.dest.update = fail
+        out, moved = cr.promote(ctx, {"proxy": ["new.example.com"]})
+        self.assertEqual(moved, ["new.example.com"])                               # 待审照常移出
+        notes = [n for _, _, _, ns in out for n in ns]
+        self.assertTrue(any("本机没记下这次提交" in n for n in notes))
+        self.assertFalse(any("上线后自动让 Clash 重新取" in n for n in notes))
+
+    @unittest.skipUnless(os.name == "nt", "只有 Windows 上打开着的文件不能被替换")
+    def test_atomic_write_waits_for_reader(self):
+        path = os.path.join(self.fx.dir, "held.json")
+        cr._atomic_write_text(path, "old")
+        f = open(path, encoding="utf-8")
+        t = threading.Timer(0.3, f.close); t.start()
+        try: cr._atomic_write_text(path, "new")
+        finally: t.join(); f.close()
+        with open(path, encoding="utf-8") as g: self.assertEqual(g.read(), "new")
+
     def test_status(self):
         ctx = self.fx.ctx()
         with FakeCore({s["name"]: 1 for s in ctx.sets}, {}):

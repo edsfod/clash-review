@@ -548,7 +548,9 @@ class data_lock:
 # 已提交的决定也记在那里；上线后（GET /deployments/<提交>）让内核立即重新取对应的规则集，不用等它的更新间隔。
 DEST_TTL = 600          # 秒：服务端条目的缓存多久重取一次（watch 每次落盘都读）
 DEST_GIVE_UP = 1800     # 秒：提交后这么久仍未上线，不再等
-DEST_KEEP = 86400       # 秒：已结束的提交记录保留多久（status 里看得到）
+DEST_KEEP = 86400       # 秒：已上线的提交记录保留多久（status 里看得到）；没上线的一直留着，直到查到上线
+DEST_RECHECK = 600      # 秒：部署失败、超时的提交隔这么久再查一次（后面的部署可能已经把它带上线）
+_dest_checked = {}      # (状态文件, 提交号) -> 本进程上次查它的时间
 DEST_DIRECT_TIMEOUT = 8 # 秒：直连最多等这么久，再改经本机代理（先后见 Destination.routes）
 
 class DestError(Exception):
@@ -562,6 +564,7 @@ class Destination:
         self.rulesets=conf.get("rulesets") or {}; self.admin_url=conf.get("admin_url") or ""
         self.path=os.path.join(ctx.review, "destination.json")
         self.retry_at=0.0; self.last_error=""
+        self.unrecorded=set()      # 服务端已提交、本机没记下的提交号
 
     # -- 状态文件：{"snapshot": {time, head, expires, sets: [{id, path, version, behavior, entries}]}, "submitted": [...]} --
     def load(self):
@@ -635,7 +638,8 @@ class Destination:
             return snap and dict(snap, stale=str(e))
         snap={"time": time.time(), "head": headers.get("x-head", ""), "expires": headers.get("x-credential-expires", ""),
               "sets": [{k: s.get(k) for k in ("id", "path", "version", "behavior", "entries", "layer", "category")} for s in js]}
-        self.update(lambda d: d.update(snapshot=snap))
+        try: self.update(lambda d: d.update(snapshot=snap))
+        except OSError: pass       # 缓存写不进去（含锁超时）：这次照用取到的内容，下次再取
         return snap
 
     @staticmethod
@@ -689,30 +693,57 @@ class Destination:
                 x["entries"]=es
                 if versions.get(x["id"]): x["version"]=versions[x["id"]]
             if commit: d["submitted"].append(rec)
-        self.update(apply)
-        return commit, results, list(js.get("notes") or [])
+        notes=list(js.get("notes") or [])
+        # 到这里服务端已经提交：本机记录写不进去不能当成写入失败抛出去，否则待审、忽略、决定记录这些后续步骤全被跳过
+        try: self.update(apply)
+        except OSError as e:
+            self.unrecorded.add(commit)
+            notes.append(f"服务端已写入，但本机没记下这次提交（{e}）：不用重做；Clash 会按规则集的更新间隔取到")
+        return commit, results, notes
+
+    def committed_note(self, commit):
+        head=f"已提交到规则服务（{commit[:7]}）"
+        return head if commit in self.unrecorded else head+"，上线后自动让 Clash 重新取，一般一两分钟"
 
     def pending(self):
         return [r for r in self.load()["submitted"] if r["state"]=="pending"]
 
+    def _to_check(self, rec, now):
+        """这条记录现在要不要问服务端：等待上线的每次都问；部署失败、超时的隔 DEST_RECHECK 问一次。"""
+        if rec["state"]=="live": return False
+        return rec["state"]=="pending" or now-_dest_checked.get((self.path, rec["commit"]), 0)>=DEST_RECHECK
+
+    @staticmethod
+    def _expired(rec, now):
+        return rec["state"]=="live" and now-rec["time"]>=DEST_KEEP
+
+    def due(self):
+        """settle() 现在有没有事做：有记录要查，或有过期的记录要清。"""
+        now=time.time()
+        return any(self._to_check(r, now) or self._expired(r, now) for r in self.load()["submitted"])
+
     def settle(self):
-        """查已提交的决定上线没有；上线的让内核立即重新取对应的规则集。返回这次状态有变化的记录。"""
-        now=time.time(); changed=[]
-        for rec in self.pending():
-            rec=dict(rec)
-            if now-rec["time"]>DEST_GIVE_UP: rec["state"]="timeout"; changed.append(rec); continue
+        """查还没上线的提交（含部署失败、超时的）；上线的让内核立即重新取对应的规则集。顺带清掉过期的已上线记录。
+        返回这次状态有变化的记录。"""
+        now=time.time(); changed=[]; records=self.load()["submitted"]
+        for rec in records:
+            if not self._to_check(rec, now): continue
+            _dest_checked[(self.path, rec["commit"])]=now
             try: status, _, js = self.call("GET", f"/deployments/{rec['commit']}")
-            except DestError: continue
-            st=(js or {}).get("state") if isinstance(js, dict) else None
-            if status!=200 or st not in ("live", "failed"): continue
-            rec["state"]=st; rec["run"]=js.get("run", "")
+            except DestError: status, js = None, None
+            st=js.get("state") if status==200 and isinstance(js, dict) else None
+            if st not in ("live", "failed"):
+                st="timeout" if rec["state"]=="pending" and now-rec["time"]>DEST_GIVE_UP else None
+            if st is None or st==rec["state"]: continue
+            rec=dict(rec, state=st)
+            if st!="timeout": rec["run"]=js.get("run", "")
             if st=="live": rec["kernel"]=self.refresh_kernel(rec["rulesets"])
             changed.append(rec)
-        if changed:
+        if changed or any(self._expired(r, now) for r in records):
             by={r["commit"]: r for r in changed}
             def apply(d):
                 merged=[by.get(r["commit"], r) for r in d["submitted"]]
-                d["submitted"]=[r for r in merged if r["state"]=="pending" or now-r["time"]<DEST_KEEP]
+                d["submitted"]=[r for r in merged if not self._expired(r, now)]
             self.update(apply)
         return changed
 
@@ -775,14 +806,14 @@ def dest_edit(ctx, op, rid, entry, to=None, exact=False):
         ops=[{"op": "remove", "ruleset": rid, "entry": entry}] + ([{"op": "add", "ruleset": to, "entry": entry}] if op=="move" else [])
         commit, results, server = ctx.dest.change(ops, {i: sets[i].get("version") for i in {o["ruleset"] for o in ops}})
     notes+=server
-    notes.append(f"已提交到规则服务（{commit[:7]}），上线后自动让 Clash 重新取，一般一两分钟" if commit else "没有变化")
+    notes.append(ctx.dest.committed_note(commit) if commit else "没有变化")
     return [r["entry"] for r in results if r.get("op")=="add" and r.get("result")=="done"], notes
 
 def dest_settler(ctx, stop, every=15):
-    """常驻进程（watch、网页）里的后台线程：有已提交未上线的决定时，每隔一会儿查一次。"""
+    """常驻进程（watch、网页）里的后台线程：有没上线的提交或过期记录时处理（查的间隔见 Destination._to_check）。"""
     while not stop.wait(every):
         try:
-            if ctx.dest and ctx.dest.pending():
+            if ctx.dest and ctx.dest.due():
                 for r in ctx.dest.settle():
                     _append_scanlog(ctx, f"destination {r['commit'][:7]} {r['state']}" + (f": {r.get('kernel')}" if r.get("kernel") else ""))
         except Exception as e:
@@ -1764,19 +1795,30 @@ def _read_head(path):
                 head.append(line.rstrip("\n"))
     return head
 
+REPLACE_WAIT = 3.0      # 秒：替换目标被占用时最多重试这么久
+
+def _replace(src, dst):
+    """os.replace，目标被占用时重试。Windows 上别的进程正打开着目标文件（读也算）时替换报「拒绝访问」。"""
+    end=time.monotonic()+REPLACE_WAIT; pause=0.01
+    while True:
+        try: os.replace(src, dst); return
+        except PermissionError:
+            if time.monotonic()>=end: raise
+            time.sleep(pause); pause=min(pause*2, 0.2)
+
 # ---- 占位条目（清单删空时回填，避免 mihomo 对空 payload 报错）----
 DOMAIN_PLACEHOLDER = "placeholder.never-match.invalid"
 IP_PLACEHOLDER     = "198.51.100.0/24"   # 文档保留段，永不匹配真实流量
 
 def _atomic_write_text(path, text):
-    """原子写：先写临时文件、fsync 落盘，再 os.replace 覆盖目标。
+    """原子写：先写临时文件、fsync 落盘，再覆盖目标（_replace）。
     历史上 my-*.yaml 曾因「边写边被中断」留下截断的 *.corrupt-bak；原子写杜绝此类损坏。"""
     d=os.path.dirname(os.path.abspath(path)) or "."
     fd,tmp=tempfile.mkstemp(dir=d, suffix=".tmp")
     try:
         with os.fdopen(fd,"w",encoding="utf-8",newline="\n") as f:
             f.write(text); f.flush(); os.fsync(f.fileno())
-        os.replace(tmp,path)
+        _replace(tmp,path)
     except BaseException:
         try: os.remove(tmp)
         except OSError: pass
@@ -1855,7 +1897,7 @@ def dest_add(ctx, items, notes):
         if e and (k, c, e) not in adds: adds.append((k, c, e))
     commit, done, server_notes = ctx.dest.write(adds)
     notes+=server_notes
-    if commit: notes.append(f"已提交到规则服务（{commit[:7]}），上线后自动让 Clash 重新取，一般一两分钟")
+    if commit: notes.append(ctx.dest.committed_note(commit))
     elif adds: notes.append("规则服务上已经有这些条目，没有改动")
     return done
 
@@ -2325,7 +2367,7 @@ def dest_status(ctx, bad, live=False):
     live：当场问一次服务端（命令行 status）；否则用缓存的服务端条目判断（网页顶栏常刷新，每次联网要一两秒）。"""
     dest=ctx.dest
     try:
-        if dest.pending(): dest.settle()
+        if dest.due(): dest.settle()
     except Exception: pass
     out={"endpoint": dest.endpoint, "admin_url": dest.admin_url, "ok": False, "error": "", "head": "", "expires": "",
          "targets": [], "submitted": dest.load()["submitted"]}
@@ -2409,7 +2451,7 @@ def cmd_status(ctx, args):
             mark="✓" if t["id"] and (t["exists"] or not x["ok"]) and t["provider"] else "✗"
             print(f"  {mark} {what:6} → {t['id'] or '（未指定）'}" + (f"  Clash 里是 {t['provider']}" if t["provider"] else "  Clash 里没有对应的规则集"))
         for r in x["submitted"][-5:]:
-            st={"pending": "等待上线", "live": "已上线", "failed": "部署失败", "timeout": "未上线（已不再等）"}[r["state"]]
+            st={"pending": "等待上线", "live": "已上线", "failed": "部署失败", "timeout": "超过半小时仍未上线"}[r["state"]]
             print(f"  · {r['commit'][:7]} {st}  {', '.join(r['entries'][:3])}" + (f"  {r['kernel']}" if r.get("kernel") else ""))
         if x["admin_url"]: print(f"  检索、修改已有规则：{x['admin_url']}")
 
