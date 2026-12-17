@@ -83,7 +83,7 @@ nav.tabs { display: flex; gap: 2px; align-self: stretch; }
 .hint { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--ink3); flex-wrap: wrap; }
 .list { flex-grow: 1; overflow: auto; border-top: 1px solid var(--line); background: var(--surface); }
 .ghead { display: flex; gap: 10px; align-items: center; padding: 14px 20px 6px 20px; font-size: 12px; color: var(--ink3); }
-.ghead b { color: var(--ink); font-weight: inherit; }
+.ghead b { color: var(--ink); font-weight: inherit; white-space: nowrap; }
 .row { display: grid; align-items: start; column-gap: 16px; padding: 9px 20px; border-top: 1px solid var(--line2); }
 .row:hover { background: var(--sheet); }
 .row.focus, .row.focus:hover { background: var(--surface2); }
@@ -98,9 +98,21 @@ nav.tabs { display: flex; gap: 2px; align-self: stretch; }
 .r-entry { grid-template-columns: minmax(0,1fr) auto; align-items: center; padding: 6px 20px; }
 .r-audit { grid-template-columns: 44px minmax(0,1fr) auto; align-items: center; padding: 6px 20px; }
 .r-ignored { grid-template-columns: minmax(0,1fr) 64px auto; align-items: center; }
-.r-blocked { grid-template-columns: 76px minmax(0,1fr) auto; align-items: center; }
-.r-blocked .when { font-family: var(--mono); font-size: 12px; color: var(--ink2); white-space: nowrap; }
-.r-blocked .link { text-decoration: none; }
+/* 被拒页：左栏归类，右栏是刚拦下的（实时更新放在旁边，不会把左栏正要点的按钮顶走） */
+.denied { flex-grow: 1; display: flex; min-height: 0; }
+.denied > .pane { background: var(--surface); }
+aside.recent { width: 340px; flex-shrink: 0; display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--line); border-top: 1px solid var(--line); background: var(--sheet); }
+.rhead { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.rhead b { font-weight: 600; }
+.rhead .seg button { height: 24px; padding: 0 8px; font-size: 12px; }
+.rlist { flex-grow: 1; overflow: auto; }
+.r-recent { grid-template-columns: 54px minmax(0,1fr); column-gap: 8px; padding: 8px 12px; }
+.r-recent .when { font-family: var(--mono); font-size: 12px; color: var(--ink2); white-space: nowrap; }
+.r-recent .acts { margin-top: 6px; }
+.r-recent .acts:empty { display: none; }
+.r-recent .link { text-decoration: none; padding-left: 0; }
+.r-recent:hover { background: var(--surface2); }
+.rlist .empty { padding: 40px 14px; }
 .stopped { padding: 8px 20px; font-size: 12px; color: var(--amber); background: var(--amber-soft); border-top: 1px solid var(--line); }
 .empty { padding: 80px 20px; text-align: center; color: var(--ink3); }
 .bar { display: flex; align-items: center; gap: 16px; padding: 10px 20px; border-top: 1px solid var(--line); background: var(--sheet); flex-shrink: 0; flex-wrap: wrap; }
@@ -141,6 +153,10 @@ dialog.help code { font-family: var(--mono); font-size: 12px; color: var(--ink);
   background: var(--crimson-soft); color: var(--crimson); border: 1px solid var(--crimson); }
 
 /* ---------- 窄窗口（半屏以下）：列表行改两行 ---------- */
+@media (max-width: 1100px) {
+  .denied { flex-direction: column; }
+  aside.recent { order: -1; width: auto; max-height: 34vh; border-left: 0; }
+}
 @media (max-width: 1024px) {
   .status .opt { display: none; }
   .r-inbox, .r-routed { grid-template-columns: minmax(0,1fr) auto; row-gap: 6px; }
@@ -149,13 +165,12 @@ dialog.help code { font-family: var(--mono); font-size: 12px; color: var(--ink);
   nav.sets { width: 200px; }
 }
 @media (max-width: 720px) {
+  .ghead { flex-wrap: wrap; }
   header.top { height: auto; flex-wrap: wrap; padding: 6px 12px; gap: 8px; }
   .status { flex-basis: 100%; justify-content: flex-start; }
   .split { flex-direction: column; }
   nav.sets { width: auto; flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--line); }
   nav.sets .set { width: auto; flex: 1 1 160px; }
-  .r-blocked { grid-template-columns: 62px minmax(0,1fr); row-gap: 6px; }
-  .r-blocked > .acts { grid-column: 2; }
 }
 
 
@@ -164,7 +179,8 @@ dialog.help code { font-family: var(--mono); font-size: 12px; color: var(--ink);
    分歧用琥珀（预警）；名单收录用绛红字（异常）但只是小标签，不铺底色。 */
 .tag { display: inline-block; font-size: 11.5px; line-height: 16px; padding: 0 6px; border-radius: 3px; border: 1px solid var(--line);
   color: var(--ink2); margin-right: 6px; white-space: nowrap; vertical-align: 1px; }
-.tag.list { color: var(--crimson); border-color: var(--crimson-soft); }
+/* “list” 这个类名与列表容器 .list 撞了，这里撤掉容器的样式，否则标签和同行文字对不齐 */
+.tag.list { color: var(--crimson); border-color: var(--crimson-soft); flex-grow: 0; overflow: visible; background: none; }
 .tag.rec { color: var(--copper); border-color: var(--copper); }
 .tag.split { color: var(--amber); border-color: var(--amber); background: var(--amber-soft); }
 .tag.busy { color: var(--ink3); border-style: dashed; }

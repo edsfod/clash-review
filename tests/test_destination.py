@@ -222,6 +222,14 @@ class RuleService(unittest.TestCase):
                          {"a.manual.example": "rule", "t.listed.example": "list", "new.example": "unlisted",
                           "ads.example": "builtin", "x.allowed.example": "allowed"})
 
+    def test_suspicious_skips_hosts_already_being_rejected(self):
+        ctx = self.fx.ctx()
+        rec = lambda last: dict(cr._new_rec("2026-01-01 00:00:00.000"), count=9, last=last)
+        cr.save_routed(ctx.routed, {"direct": {"analytics.old.example": rec("2026-01-02 00:00:00.000"),
+                                               "analytics.now.example": rec("2026-01-02 00:00:00.000")}, "proxy": {}})
+        cr.save_reject_hits(ctx, {"since": "x", "entries": {"analytics.now.example": {"count": 1, "first": "2026-01-03", "last": "2026-01-03 00:00:00.000"}}})
+        self.assertEqual([h for h, *_ in cr.suggest_routed(ctx)], ["analytics.old.example"])
+
     def test_web_allow_writes_the_service(self):
         import clash_review_web as web
         ctx = self.fx.ctx()

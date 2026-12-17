@@ -1075,10 +1075,12 @@ def suggest_routed(ctx, routed=None, include_reviewed=False):
     """返回 [(host, bucket, score, reasons, rec)]，按分数降序，只含分数 ≥ SUGGEST_MIN 的。"""
     routed=routed if routed is not None else load_routed(ctx.routed)
     learned=_learned(ctx, routed); reviewed=set() if include_reviewed else load_reviewed(ctx)
+    rejected=load_reject_hits(ctx)["entries"]     # 放行之后又被规则拒过的：现在已经拦住，不用再挑出来
     out=[]
     for bucket in ("direct","proxy"):
         for h, rec in routed[bucket].items():
             if h in reviewed: continue
+            if rejected.get(h, {}).get("last", "") >= rec.get("last", "~"): continue
             sc, why=score_host(h, rec, learned)
             if sc>=SUGGEST_MIN: out.append((h, bucket, sc, why, rec))
     out.sort(key=lambda x:(-x[2], -x[4]["count"]))

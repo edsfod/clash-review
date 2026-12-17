@@ -6,10 +6,10 @@ const KINDS = [['proxy', '代理', '1'], ['direct', '直连', '2'], ['reject', '
 
 const S = {
   page: 'pending', status: null, susCount: null,
-  pending: { data: null, choice: {}, focus: null, open: {}, result: [] },
+  pending: { data: null, q: '', choice: {}, focus: null, open: {}, result: [] },
   routed: { view: 'sus', markView: {}, sus: null, list: null, dir: null, dirBusy: {}, dirGen: null, totals: null, q: '', mark: {}, focus: null, result: [] },
   rules: { sets: null, tidy: null, sel: null, view: 'entries', q: '', draft: '', undo: null, result: [] },
-  blocked: { data: null, view: 'new', q: '', busy: null, result: [] },
+  blocked: { data: null, view: 'list', busy: null, result: [] },
 };
 
 // ---------------- 工具 ----------------
@@ -160,14 +160,13 @@ document.addEventListener('change', (e) => {
 // ---------------- 路由与渲染 ----------------
 function route() {
   const p = (location.hash || '#pending').slice(1);
-  S.page = ['pending', 'blocked', 'routed', 'rules'].includes(p) ? p : 'pending';
+  S.page = ['pending', 'routed', 'rules'].includes(p) ? p : 'pending';
   document.querySelectorAll('.tab').forEach((a) => a.classList.toggle('on', a.dataset.page === S.page));
   render();
   guard(loadPage);
 }
 async function loadPage() {
-  if (S.page === 'pending') await loadPending();
-  else if (S.page === 'blocked') await loadBlocked();
+  if (S.page === 'pending') await Promise.all([loadPending(), loadBlocked()]);
   else if (S.page === 'routed') await loadRouted();
   else await loadRules();
 }
@@ -188,12 +187,16 @@ function render() {
   if (pointerDown || composing) { renderLater = true; return; }
   const old = document.querySelector('#page .list');
   const top = old ? old.scrollTop : 0;
+  const oldSide = document.querySelector('#page .rlist');
+  const sideTop = oldSide ? oldSide.scrollTop : 0;
   const a = document.activeElement;
   const keep = a && a.id && $('page').contains(a) && 'selectionStart' in a ? { id: a.id, s: a.selectionStart, e: a.selectionEnd } : null;
-  const html = S.page === 'pending' ? pendingHTML() : S.page === 'blocked' ? blockedHTML() : S.page === 'routed' ? routedHTML() : rulesHTML();
+  const html = S.page === 'pending' ? deniedHTML() : S.page === 'routed' ? routedHTML() : rulesHTML();
   $('page').innerHTML = html;
   const list = document.querySelector('#page .list');
   if (list) list.scrollTop = top;
+  const side = document.querySelector('#page .rlist');
+  if (side) side.scrollTop = sideTop;
   const el = keep && $(keep.id);
   if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(keep.s, keep.e); } catch (e) { /* 不支持选区的输入框 */ } }
 }
@@ -201,7 +204,7 @@ function renderList() {   // 只换列表，不动页头（搜索框保持焦点
   const list = document.querySelector('#page .list');
   if (!list) return render();
   const top = list.scrollTop;
-  list.innerHTML = S.page === 'routed' ? routedRowsHTML() : S.page === 'rules' ? entriesHTML() : S.page === 'blocked' ? blockedRowsHTML() : '';
+  list.innerHTML = S.page === 'routed' ? routedRowsHTML() : S.page === 'rules' ? entriesHTML() : '';
   list.scrollTop = top;
 }
 function scrollFocus() {
@@ -342,7 +345,7 @@ function aiHosts(kind) {
   return open.length ? open : rows.map((r) => r.host);
 }
 function aiBtn() {
-  return '<button class="btn btn-ghost btn-sm" data-act="ai-open" title="把本页还没选的项连同判断策略复制出去，问网页版 AI；把它的回复贴回来，导入为选择">网页 AI</button>';
+  return '<button class="btn btn-sm" data-act="ai-open" title="把本页还没选的项连同判断策略复制出去，问网页版 AI；把它的回复贴回来，导入为选择">网页 AI</button>';
 }
 async function aiOpen() {
   const kind = AI_KIND(); const hosts = aiHosts(kind);
@@ -420,6 +423,18 @@ function pendingItems() {
   const { multi, singles } = pendingSections();
   return [...multi.flatMap((g) => g.items), ...singles];
 }
+// 搜索框只筛显示与键盘移动，不动已经做的选择（pendingItems 是完整清单）
+const matches = (q, host, proc) => !q || `${host} ${proc}`.toLowerCase().includes(q);
+function shownSections() {
+  const q = S.pending.q.trim().toLowerCase(); const { multi, singles } = pendingSections();
+  if (!q) return { multi, singles };
+  const hit = (i) => matches(q, i.host, i.procs.join(' '));
+  return { multi: multi.map((g) => ({ ...g, items: g.items.filter(hit) })).filter((g) => g.items.length), singles: singles.filter(hit) };
+}
+function shownItems() {
+  const { multi, singles } = shownSections();
+  return [...multi.flatMap((g) => g.items), ...singles];
+}
 function pendingCounts() {
   const P = S.pending; const c = { proxy: 0, direct: 0, reject: 0, ignore: 0, rest: 0 };
   pendingItems().forEach((i) => { const k = P.choice[i.host]; if (k) c[k] += 1; else c.rest += 1; });
@@ -430,9 +445,10 @@ function pendingHTML() {
   const P = S.pending; const c = pendingCounts();
   let body;
   if (!P.data) body = '<div class="empty">读取中…</div>';
-  else if (!pendingItems().length) body = '<div class="empty">待审清单已清空。</div>';
+  else if (!pendingItems().length) body = '<div class="empty">待归类的已经清空。</div>';
+  else if (!shownItems().length) body = '<div class="empty">待归类里没有匹配的。</div>';
   else {
-    const { multi, singles } = pendingSections();
+    const { multi, singles } = shownSections();
     body = multi.map((g, gi) => {
       const procs = [...new Set(g.items.flatMap((i) => i.procs))];
       return `<div class="ghead"><b>同一次访问</b><span>${esc(g.last.slice(5, 16))}${procs.length ? ' · ' + esc(procs.join('、')) : ''} · ${g.items.length} 项</span>
@@ -444,9 +460,7 @@ function pendingHTML() {
       body += `<div class="ghead"><b>单独出现</b><span>${singles.length} 项</span></div>` + singles.map((it) => inboxRowHTML(it, new Set())).join('');
     }
   }
-  return `<div class="phead"><h1>漏网待审</h1>${helpBtn()}<span class="muted" style="font-size:13px">最终落到 MATCH,REJECT 的连接 · 同一次访问带出的归在一起</span>
-      <span class="grow"></span>${pendingItems().length ? aiBtn() : ''}${genHTML('pending', pendingItems().length)}${kbdHint([['↑ ↓', '选择'], ['1', '代理'], ['2', '直连'], ['3', '拉黑'], ['4', '忽略'], ['0', '撤销'], ['Space', '展开上下文'], ['?', '理由']])}</div>
-    <div class="list">${body}${ignoredHTML()}</div>
+  return `<div class="list">${body}${ignoredHTML()}</div>
     ${resultHTML(P.result, 'pending')}
     <div class="bar"><span>已选 <b class="mono">${c.chosen}</b> 项</span>
       <span style="font-size:13px;color:var(--ink2)">代理 <b class="mono" style="color:var(--teal)">${c.proxy}</b> · 直连 <b class="mono">${c.direct}</b> · 拉黑 <b class="mono" style="color:var(--crimson)">${c.reject}</b> · 忽略 <b class="mono">${c.ignore}</b></span>
@@ -519,24 +533,24 @@ async function pendingApply() {
 // ---------------- 拦截（最近被拒的连接）----------------
 // 网站或功能突然坏了时来这里：名单、内置清单拒掉的连接不进待审，别处看不到
 const SRC_CN = { list: '名单', unlisted: '未收录', rule: '手工拉黑', builtin: '内置清单', allowed: '已放行' };
-const BLOCKED_VIEWS = [['new', '名单和未收录', (s) => s !== 'rule' && s !== 'builtin'], ['all', '全部', () => true]];
 async function loadBlocked() {
   S.blocked.data = await api('/api/blocked');
-  render();
+  if (S.page === 'pending') render();
 }
 // 停在本页时每 3 秒看一次，内容变了才重画；取不到就等下一次（不弹提示，免得刷屏）
 setInterval(async () => {
-  if (S.page !== 'blocked' || document.hidden || S.blocked.busy) return;
+  if (S.page !== 'pending' || document.hidden || S.blocked.busy) return;
   try {
     const data = await api('/api/blocked');
     if (JSON.stringify(data) !== JSON.stringify(S.blocked.data)) { S.blocked.data = data; render(); }
   } catch (e) { /* 服务停了或正在重启 */ }
 }, 3000);
 function blockedRows() {
-  const B = S.blocked; const q = B.q.trim().toLowerCase();
-  const keep = BLOCKED_VIEWS.find((v) => v[0] === B.view)[2];
-  // 搜索时查全部来源：找某个网站时，不该被当前视图藏起来
-  return (B.data?.rows || []).filter((r) => (q ? `${r.host} ${r.proc}`.toLowerCase().includes(q) : keep(r.source)));
+  const B = S.blocked; const q = S.pending.q.trim().toLowerCase();
+  // 未收录的就是左栏要归类的那些，这里不再列。搜索时查全部来源：找某个网站时不该被当前视图藏起来
+  const rows = (B.data?.rows || []).filter((r) => r.source !== 'unlisted');
+  if (q) return rows.filter((r) => matches(q, r.host, r.proc));
+  return B.view === 'all' ? rows : rows.filter((r) => r.source === 'list' || r.source === 'allowed');
 }
 function blockedWhen(t) {
   const now = new Date(); const p = (n) => String(n).padStart(2, '0');
@@ -546,33 +560,37 @@ function blockedRowHTML(r) {
   const busy = S.blocked.busy === r.host;
   const allow = (k, l) => `<button class="act" data-act="k-allow" data-h="${esc(r.host)}" data-k="${k}" ${S.blocked.busy ? 'disabled' : ''}>${l}</button>`;
   const acts = r.source === 'list' ? (busy ? '<span class="muted">提交中…</span>' : allow('proxy', '走代理') + allow('direct', '直连'))
-    : r.source === 'unlisted' ? '<a class="link" href="#pending">到待审归类</a>'
     : r.source === 'rule' ? '<a class="link" href="#rules">到规则页改</a>'
     : r.source === 'allowed' ? '<span class="muted">等内核取到新规则</span>'
     : '<span class="muted">归类解不开</span>';
-  return `<div class="row r-blocked"><span class="when">${esc(blockedWhen(r.last))}</span>
+  return `<div class="row r-recent"><span class="when">${esc(blockedWhen(r.last))}</span>
     <div style="min-width:0"><div class="host">${esc(r.host)}</div>
-      <div class="sub"><span class="tag${r.source === 'list' ? ' list' : ''}" title="${esc(r.reason)}">${SRC_CN[r.source]}</span>${r.proc ? `<span class="p">${esc(r.proc)}</span> · ` : ''}端口 ${esc(r.port)} · ${fmtN(r.count)} 次</div></div>
-    <div class="acts">${acts}</div></div>`;
+      <div class="sub"><span class="tag${r.source === 'list' ? ' list' : ''}" title="${esc(r.reason)}">${SRC_CN[r.source]}</span>${r.proc ? `<span class="p">${esc(r.proc)}</span> · ` : ''}${fmtN(r.count)} 次</div>
+      <div class="acts">${acts}</div></div></div>`;
 }
 function blockedRowsHTML() {
   const B = S.blocked;
   if (!B.data) return '<div class="empty">读取中…</div>';
   const rows = blockedRows();
   if (rows.length) return rows.map(blockedRowHTML).join('');
-  if (!B.data.rows.length) return '<div class="empty">还没有记录。之后被拒的连接会出现在这里。</div>';
-  return `<div class="empty">${B.q.trim() ? '最近被拒的连接里没有匹配的。' : '最近没有名单或未收录拒掉的连接。'}</div>`;
+  if (S.pending.q.trim()) return '<div class="empty">最近拦下的里没有匹配的。</div>';
+  return `<div class="empty">${B.view === 'all' ? '还没有记录。' : '最近没有被名单拦下的。'}</div>`;
 }
-function blockedHTML() {
-  const B = S.blocked;
-  const stopped = B.data && B.data.watching === false;
-  return `<div class="phead"><h1>刚拦下的</h1>${helpBtn()}<span class="muted" style="font-size:13px">网站或功能坏了，先在这里找</span>
-      <span class="grow"></span>
-      <div class="seg" role="group" aria-label="视图">${BLOCKED_VIEWS.map(([k, l]) => `<button class="${B.view === k ? 'on' : ''}" data-act="k-view" data-k="${k}">${l}</button>`).join('')}</div>
-      <input class="fld" id="k-q" type="search" placeholder="按域名或程序查" aria-label="按域名或程序查" value="${esc(B.q)}"></div>
-    ${stopped ? '<div class="stopped">采集任务 ClashVerge-LeakScan 没在运行，这里不会有新记录。</div>' : ''}
-    <div class="list">${blockedRowsHTML()}</div>
-    ${resultHTML(B.result, 'blocked')}`;
+function deniedHTML() {
+  const P = S.pending; const B = S.blocked;
+  const views = [['list', '名单'], ['all', '含手工规则']];
+  return `<div class="phead"><h1>被拒的连接</h1>${helpBtn()}<input class="fld" id="p-q" type="search" placeholder="按域名或程序查两栏" aria-label="按域名或程序查" value="${esc(P.q)}">
+      <span class="grow"></span>${pendingItems().length ? aiBtn() : ''}${genHTML('pending', pendingItems().length)}${kbdHint([['↑ ↓', '选择'], ['1', '代理'], ['2', '直连'], ['3', '拉黑'], ['4', '忽略'], ['0', '撤销'], ['Space', '展开上下文'], ['?', '理由']])}</div>
+    <div class="denied">
+      <section class="pane" aria-label="等你归类">${pendingHTML()}</section>
+      <aside class="recent" aria-label="刚拦下的">
+        <div class="rhead"><b>刚拦下的</b><span class="grow"></span>
+          <div class="seg" role="group" aria-label="来源">${views.map(([k, l]) => `<button class="${B.view === k ? 'on' : ''}" data-act="k-view" data-k="${k}">${l}</button>`).join('')}</div></div>
+        ${B.data && B.data.watching === false ? '<div class="stopped">采集任务 ClashVerge-LeakScan 没在运行，这里不会有新记录。</div>' : ''}
+        <div class="rlist">${blockedRowsHTML()}</div>
+        ${resultHTML(B.result, 'blocked')}
+      </aside>
+    </div>`;
 }
 async function blockedAllow(host, cat) {
   const B = S.blocked;
@@ -671,7 +689,7 @@ function routedHTML() {
   const tally = [['拉黑', mk.reject, 'var(--crimson)'], ['改直连', mk.direct, ''], ['标为正常', mk.ok, ''], ['保持代理', mk.keep, '']]
     .filter(([, n], i) => n || (dir ? i === 1 || i === 3 : i === 0 || i === 2))
     .map(([l, n, c]) => `${l} <b class="mono"${c ? ` style="color:${c}"` : ''}>${n}</b>`).join(' · ');
-  return `<div class="phead"><h1>地域放行</h1>${helpBtn()}
+  return `<div class="phead"><h1>放行的连接</h1>${helpBtn()}
       <div class="seg" role="group" aria-label="视图">${views.map(([k, l, n]) => `<button class="${R.view === k ? 'on' : ''}" data-act="r-view" data-k="${k}">${l} <span class="n">${n == null ? '' : fmtN(n)}</span></button>`).join('')}</div>
       <span class="muted" style="font-size:13px">${hint}</span>
       <span class="grow"></span>${R.view === 'sus' || dir ? aiBtn() : ''}${R.view === 'sus' ? genHTML('suspicious', routedRows().length) : dir ? dirGenHTML() : ''}${kbdHint(keys)}
@@ -859,19 +877,7 @@ function auditHTML() {
 
 // ---------------- 说明（每页页头的「说明」按钮）----------------
 const HELP = {
-  blocked: { title: '拦截：这页是做什么的', html: `
-<h3>什么时候来</h3>
-<p>某个网站打不开、某个功能突然坏了。这里列出最近被内核拒掉的连接，新的在前；照着出问题的时间找，或按域名、程序名查。</p>
-<h3>来源</h3>
-<dl><dt>名单</dt><dd>拉黑规则集里由服务端并入的上游名单拒的，不进待审。误拦时点「走代理」或「直连」：写进归类规则，名单里盖住它的条目随之去掉。</dd>
-<dt>未收录</dt><dd>没有规则认领，被最后的 <code>MATCH,REJECT</code> 拒掉；到待审里归类。</dd>
-<dt>手工拉黑</dt><dd>你自己归为拉黑的；要改到规则页。默认视图不显示。</dd>
-<dt>内置清单</dt><dd>内核自带分类（如 <code>category-ads-all</code>）拒的，排在归类规则之前，归类解不开。默认视图不显示。</dd>
-<dt>已放行</dt><dd>已经归为代理或直连，内核还没取到新规则。</dd></dl>
-<h3>多久生效</h3>
-<p>提交后等规则服务上线，一般一两分钟，之后自动让内核重新取。然后回到出问题的页面刷新。</p>
-<p>同一域名与规则只列一行，保留最近 300 行，几秒更新一次。</p>` },
-  pending: { title: '漏网待审：这页是做什么的', html: `
+  pending: { title: '被拒的连接：这页是做什么的', html: `
 <h3>这页是什么</h3>
 <p>Clash 的规则最后一条是 <code>MATCH,REJECT</code>：前面所有规则都没认领的连接，一律拒绝。这是白名单式的策略——没见过的网站默认不通。</p>
 <p>被这条兜底规则拒掉的连接，由后台常驻的 watch 从内核日志里记下来、去重累计，列在这里，由你决定它们以后的去向。</p>
@@ -893,8 +899,12 @@ const HELP = {
 <h3>网页 AI</h3>
 <p>页头「网页 AI」把本页还没选的项（最多 150 项）连同判断策略与回复格式复制出去，贴给网页版 AI；它的回复贴回来，点「导入」替你选中，行内标「网页 AI：…」，鼠标停上去看理由。导入不会应用，核对后照常点「应用」。复制的内容含发起进程、前后连接的站点名与本机证据，不外发名单里的主机不导出。</p>
 <h3>主机名像文件名？</h3>
-<p>像 <code>INDEX.md</code> 这种，多半是命令行把文件名当成了网址去连（例如没加引号的 <code>*</code> 被展开成文件列表）。工具已自动过滤：后缀不是顶级域的（<code>.txt</code>、<code>.json</code> 等）一律不进待审；<code>.md</code>、<code>.py</code> 这类同时是真实顶级域的，curl、wget 等命令行下载工具连的不进待审，浏览器连的照常进。漏网的用「忽略」清掉。</p>` },
-  routed: { title: '地域放行：这页是做什么的', html: `
+<p>像 <code>INDEX.md</code> 这种，多半是命令行把文件名当成了网址去连（例如没加引号的 <code>*</code> 被展开成文件列表）。工具已自动过滤：后缀不是顶级域的（<code>.txt</code>、<code>.json</code> 等）一律不进待审；<code>.md</code>、<code>.py</code> 这类同时是真实顶级域的，curl、wget 等命令行下载工具连的不进待审，浏览器连的照常进。漏网的用「忽略」清掉。</p>
+<h3>右栏「刚拦下的」</h3>
+<p>某个网站打不开、某个功能突然坏了，先看这里：最近被内核拒掉的连接，新的在前。页头的搜索框同时查两栏。</p>
+<dl><dt>名单</dt><dd>拉黑规则集里由服务端并入的上游名单拒的，不进左栏。误拦时点「走代理」或「直连」：写进归类规则，名单里盖住它的条目随之去掉。提交后一两分钟生效，再刷新出问题的页面。</dd>
+<dt>含手工规则</dt><dd>另外列出你自己归为拉黑的（到规则页改）和内核自带分类拒的（排在归类规则之前，归类解不开）。</dd></dl>` },
+  routed: { title: '放行：这页是做什么的', html: `
 <h3>这页是什么</h3>
 <p>有一类连接不会进「待审」：它们被<b>地域规则</b>直接放行了——国内网站（GeoSite cn、GeoIP CN）直连，境外网站（GeoSite geolocation-!cn）走代理，根本走不到最后的 <code>MATCH,REJECT</code>。</p>
 <p>广告、统计、追踪也会混在里面一起被放行。这页把它们列出来，找出该拉黑的。</p>
@@ -953,7 +963,7 @@ document.addEventListener('input', (e) => {
     if (S.routed.view === 'sus' || S.routed.view === 'dir') renderList();     // 这两个视图在本页过滤，不用重新取
     else { clearTimeout(qTimer); qTimer = setTimeout(() => guard(async () => { S.routed.list = await api('/api/routed?' + new URLSearchParams({ bucket: S.routed.view, q: S.routed.q, limit: '300' })); renderList(); }), 200); }
   } else if (e.target.id === 'u-q') { S.rules.q = e.target.value; renderList(); }
-  else if (e.target.id === 'k-q') { S.blocked.q = e.target.value; renderList(); }
+  else if (e.target.id === 'p-q') { S.pending.q = e.target.value; render(); }
   else if (e.target.id === 'u-new') S.rules.draft = e.target.value;
 });
 document.addEventListener('submit', (e) => {
@@ -1073,7 +1083,7 @@ document.addEventListener('keydown', (e) => {
     return list[i < 0 ? 0 : Math.max(0, Math.min(list.length - 1, i + d))];
   };
   if (S.page === 'pending') {
-    const P = S.pending; const hosts = pendingItems().map((i) => i.host);
+    const P = S.pending; const hosts = shownItems().map((i) => i.host);
     if (e.key === 'ArrowDown' || e.key === 'j') { P.focus = move(hosts, P.focus, 1); render(); scrollFocus(); }
     else if (e.key === 'ArrowUp' || e.key === 'k') { P.focus = move(hosts, P.focus, -1); render(); scrollFocus(); }
     else if (P.focus && ['1', '2', '3', '4'].includes(e.key)) pendingPick(P.focus, KINDS[+e.key - 1][0]);
