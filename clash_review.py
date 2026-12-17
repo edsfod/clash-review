@@ -751,7 +751,8 @@ class Destination:
         """让内核重新取 Clash 配置里对应这些规则集的 http 规则集，再核对条目数。返回一句说明。"""
         snap=self.snapshot(0)
         pairs=[(s["name"], m) for s in self.ctx.sets
-               if s["type"]=="http" and (m:=self.match(s.get("url"), snap)) is not None and m["id"] in ids]
+               if s["type"]=="http" and (m:=self.match(s.get("url"), snap)) is not None and (m["id"] in ids or m.get("extra"))]
+        # 带 extra 的规则集也要重取：服务端并入哪些条目取决于归类（归为代理、直连的域名要从名单里去掉）
         if not pairs: return "Clash 配置里没有对应的规则集，内核会按自己的间隔取到"
         try:
             for name, _ in pairs:
@@ -760,8 +761,9 @@ class Destination:
             provs=pipe_get("/providers/rules").get("providers", {})
         except Exception as e:
             return f"没能让内核重新取（{e}）；内核会按自己的间隔取到"
-        diff=[f"{n} 内核 {provs.get(n, {}).get('ruleCount')} 条、服务端 {max(1, len(m.get('entries') or []))} 条"
-              for n, m in pairs if provs.get(n, {}).get("ruleCount")!=max(1, len(m.get("entries") or []))]
+        want=lambda m: max(1, len(m.get("entries") or []))+int(m.get("extra") or 0)
+        diff=[f"{n} 内核 {provs.get(n, {}).get('ruleCount')} 条、服务端 {want(m)} 条"
+              for n, m in pairs if provs.get(n, {}).get("ruleCount")!=want(m)]
         return ("内核已重新取，但条目数不符：" + "；".join(diff)) if diff else f"内核已重新取 {len(pairs)} 个规则集，条目数一致"
 
 def dest_editor(ctx):
@@ -1425,7 +1427,14 @@ def cmd_watch(ctx, args):
     threading.Thread(target=link_probe, args=(ctx, threading.Event()), daemon=True).start()
     if ctx.dest: threading.Thread(target=dest_settler, args=(ctx, threading.Event()), daemon=True).start()
     tracker=ContextTracker()
+    recent=load_recent(ctx); fresh_recent=False; saved=0.0      # 最近被拒的连接：按时间落盘，不等 flush
+    def write_recent():
+        nonlocal fresh_recent, saved
+        try: save_recent(ctx, recent); fresh_recent=False
+        except OSError as e: _append_scanlog(ctx, f"watch recent error: {e}")
+        saved=time.monotonic()
     def flush(reason):
+        if fresh_recent: write_recent()
         if not st["lines"]: return
         with data_lock(ctx):
             pending=load_pending(ctx.pending); routed=load_routed(ctx.routed)
@@ -1459,6 +1468,8 @@ def cmd_watch(ctx, args):
                     ts=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:23]
                     kind,_=record_line(payload, ts, st["p"], st["r"], cls[0], cls[1], tracker)
                     record_reject_hit(payload, ts, st["h"], rej[0], rej[1], rej_rx)
+                    if note_recent(recent, payload, ts): fresh_recent=True
+                    if fresh_recent and time.monotonic()-saved>=RECENT_EVERY: write_recent()
                     st["lines"]+=1
                     if kind=="domain": st["td"]+=1
                     elif kind=="ip":   st["ti"]+=1
@@ -1606,6 +1617,63 @@ def reject_reason(rule):
     m=re.fullmatch(r'GeoSite\((.+)\)', rule)
     if m: return f"内置分类 {m.group(1)}"
     return rule
+
+# ---------------- 最近被拒的连接（网页“拦截”页）----------------
+# 待审只收兜底拒绝；拉黑规则集（含服务端并入的名单）和内置分类拒掉的连接别处看不到，而“某个网站刚刚坏了”要找的正是它们。
+# watch 按时间落盘（待审按条数落盘，安静时要等很久）。同一主机与规则记一条。
+RECENT_MAX = 300        # 保留最近的条数
+RECENT_EVERY = 3        # 有新记录时最多隔这么多秒写一次
+
+def recent_path(ctx): return os.path.join(ctx.review, "rejects_recent.json")
+
+def load_recent(ctx):
+    try:
+        with open(recent_path(ctx), encoding="utf-8") as f: rows=json.load(f)
+        return {(r["host"], r["rule"]): r for r in rows}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+def note_recent(recent, payload, ts):
+    """payload 是一条被拒的连接时记进 recent，返回 True。"""
+    r=parse_reject(payload)
+    if r is None: return False
+    proc, host, port, rule = r
+    rec=recent.get((host, rule)) or {"host":host, "rule":rule, "count":0, "first":ts, "proc":""}
+    rec.update(last=ts, port=port, proc=proc or rec["proc"])
+    rec["count"]+=1
+    recent[(host, rule)]=rec
+    return True
+
+def save_recent(ctx, recent):
+    rows=sorted(recent.values(), key=lambda r: r["last"], reverse=True)[:RECENT_MAX]
+    recent.clear(); recent.update({(r["host"], r["rule"]): r for r in rows})
+    _atomic_write_text(recent_path(ctx), json.dumps(rows, ensure_ascii=False))
+
+def extra_count(ctx, s):
+    """规则服务发布这个规则集时另外并入、不能经接口编辑的条数（如上游拦截名单）；别的规则集是 0。"""
+    if not ctx.dest or s.get("type")!="http" or not s.get("url"): return 0
+    m=ctx.dest.match(s["url"], ctx.dest.snapshot())
+    return int((m or {}).get("extra") or 0)
+
+def blocked_rows(ctx):
+    """最近被拒的连接，新的在前，各带 source：
+    list 名单（归为代理或直连即解除）、rule 手工拉黑（到规则页改）、unlisted 兜底拒绝（到待审归类）、
+    builtin 内置分类（排在归类规则之前，归类解不开）、allowed 已经归为代理或直连、内核还没取到。"""
+    rows=sorted(load_recent(ctx).values(), key=lambda r: r["last"], reverse=True)
+    rej_dom, rej_ip = load_reject_payloads(ctx)
+    allowed=ctx.entries("domain", "proxy")+ctx.entries("domain", "direct")
+    listed={s["name"] for s in ctx.sets if s["cat"]=="reject" and extra_count(ctx, s)}
+    out=[]
+    for r in rows:
+        host, rule = r["host"], r["rule"]
+        m=re.fullmatch(r'RuleSet\((.+)\)', rule)
+        if rule=="Match": source="unlisted"
+        elif not m: source="builtin"
+        elif m[1] in listed and reject_entry_for(host, rej_dom, rej_ip) is None: source="list"
+        else: source="rule"
+        if source in ("list", "unlisted") and not is_ip(host) and domain_covered(host, allowed): source="allowed"
+        out.append(dict(r, source=source, reason=reject_reason(rule)))
+    return out
 
 def cmd_live(ctx, args):
     procs={p.strip().lower() for p in (args.procs or "").split(",") if p.strip()}
@@ -2325,8 +2393,8 @@ def status_data(ctx, live=False):
         got=ctx.dest.items_for(rs) if ctx.dest else None      # 规则服务的规则集：比的是服务端的条目，不是本地缓存
         items, err = got if got is not None else read_set(rs)
         if got is not None:
-            # 空清单在文件里是一条占位，内核也算一条；extra 是服务端发布时另外并入、不能编辑的条数
-            raw=max(1, len(items))+int(ctx.dest.match(rs["url"], ctx.dest.snapshot()).get("extra") or 0)
+            # 空清单在文件里是一条占位，内核也算一条；另加服务端发布时并入、不能编辑的条数
+            raw=max(1, len(items))+extra_count(ctx, rs)
         else: raw=len(load_payload(path)) if not err and rs["format"]=="yaml" else len(items)     # 与内核比对的条数含占位
         mt=datetime.datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M:%S") if path and os.path.exists(path) else ""
         s={"name":name, "kind":rs["kind"], "cat":rs["cat"], "count":None if err else raw, "mtime":mt, "core_count":None,

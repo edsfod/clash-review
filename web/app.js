@@ -9,6 +9,7 @@ const S = {
   pending: { data: null, choice: {}, focus: null, open: {}, result: [] },
   routed: { view: 'sus', markView: {}, sus: null, list: null, dir: null, dirBusy: {}, dirGen: null, totals: null, q: '', mark: {}, focus: null, result: [] },
   rules: { sets: null, tidy: null, sel: null, view: 'entries', q: '', draft: '', undo: null, result: [] },
+  blocked: { data: null, view: 'new', q: '', busy: null, result: [] },
 };
 
 // ---------------- 工具 ----------------
@@ -159,13 +160,14 @@ document.addEventListener('change', (e) => {
 // ---------------- 路由与渲染 ----------------
 function route() {
   const p = (location.hash || '#pending').slice(1);
-  S.page = ['pending', 'routed', 'rules'].includes(p) ? p : 'pending';
+  S.page = ['pending', 'blocked', 'routed', 'rules'].includes(p) ? p : 'pending';
   document.querySelectorAll('.tab').forEach((a) => a.classList.toggle('on', a.dataset.page === S.page));
   render();
   guard(loadPage);
 }
 async function loadPage() {
   if (S.page === 'pending') await loadPending();
+  else if (S.page === 'blocked') await loadBlocked();
   else if (S.page === 'routed') await loadRouted();
   else await loadRules();
 }
@@ -188,7 +190,7 @@ function render() {
   const top = old ? old.scrollTop : 0;
   const a = document.activeElement;
   const keep = a && a.id && $('page').contains(a) && 'selectionStart' in a ? { id: a.id, s: a.selectionStart, e: a.selectionEnd } : null;
-  const html = S.page === 'pending' ? pendingHTML() : S.page === 'routed' ? routedHTML() : rulesHTML();
+  const html = S.page === 'pending' ? pendingHTML() : S.page === 'blocked' ? blockedHTML() : S.page === 'routed' ? routedHTML() : rulesHTML();
   $('page').innerHTML = html;
   const list = document.querySelector('#page .list');
   if (list) list.scrollTop = top;
@@ -199,7 +201,7 @@ function renderList() {   // 只换列表，不动页头（搜索框保持焦点
   const list = document.querySelector('#page .list');
   if (!list) return render();
   const top = list.scrollTop;
-  list.innerHTML = S.page === 'routed' ? routedRowsHTML() : S.page === 'rules' ? entriesHTML() : '';
+  list.innerHTML = S.page === 'routed' ? routedRowsHTML() : S.page === 'rules' ? entriesHTML() : S.page === 'blocked' ? blockedRowsHTML() : '';
   list.scrollTop = top;
 }
 function scrollFocus() {
@@ -514,6 +516,75 @@ async function pendingApply() {
   await afterWrite();
 }
 
+// ---------------- 拦截（最近被拒的连接）----------------
+// 网站或功能突然坏了时来这里：名单、内置清单拒掉的连接不进待审，别处看不到
+const SRC_CN = { list: '名单', unlisted: '未收录', rule: '手工拉黑', builtin: '内置清单', allowed: '已放行' };
+const BLOCKED_VIEWS = [['new', '名单和未收录', (s) => s !== 'rule' && s !== 'builtin'], ['all', '全部', () => true]];
+async function loadBlocked() {
+  S.blocked.data = await api('/api/blocked');
+  render();
+}
+// 停在本页时每 3 秒看一次，内容变了才重画；取不到就等下一次（不弹提示，免得刷屏）
+setInterval(async () => {
+  if (S.page !== 'blocked' || document.hidden || S.blocked.busy) return;
+  try {
+    const data = await api('/api/blocked');
+    if (JSON.stringify(data) !== JSON.stringify(S.blocked.data)) { S.blocked.data = data; render(); }
+  } catch (e) { /* 服务停了或正在重启 */ }
+}, 3000);
+function blockedRows() {
+  const B = S.blocked; const q = B.q.trim().toLowerCase();
+  const keep = BLOCKED_VIEWS.find((v) => v[0] === B.view)[2];
+  // 搜索时查全部来源：找某个网站时，不该被当前视图藏起来
+  return (B.data?.rows || []).filter((r) => (q ? `${r.host} ${r.proc}`.toLowerCase().includes(q) : keep(r.source)));
+}
+function blockedWhen(t) {
+  const now = new Date(); const p = (n) => String(n).padStart(2, '0');
+  return t.slice(0, 10) === `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}` ? t.slice(11, 19) : t.slice(5, 16);
+}
+function blockedRowHTML(r) {
+  const busy = S.blocked.busy === r.host;
+  const allow = (k, l) => `<button class="act" data-act="k-allow" data-h="${esc(r.host)}" data-k="${k}" ${S.blocked.busy ? 'disabled' : ''}>${l}</button>`;
+  const acts = r.source === 'list' ? (busy ? '<span class="muted">提交中…</span>' : allow('proxy', '走代理') + allow('direct', '直连'))
+    : r.source === 'unlisted' ? '<a class="link" href="#pending">到待审归类</a>'
+    : r.source === 'rule' ? '<a class="link" href="#rules">到规则页改</a>'
+    : r.source === 'allowed' ? '<span class="muted">等内核取到新规则</span>'
+    : '<span class="muted">归类解不开</span>';
+  return `<div class="row r-blocked"><span class="when">${esc(blockedWhen(r.last))}</span>
+    <div style="min-width:0"><div class="host">${esc(r.host)}</div>
+      <div class="sub"><span class="tag${r.source === 'list' ? ' list' : ''}" title="${esc(r.reason)}">${SRC_CN[r.source]}</span>${r.proc ? `<span class="p">${esc(r.proc)}</span> · ` : ''}端口 ${esc(r.port)} · ${fmtN(r.count)} 次</div></div>
+    <div class="acts">${acts}</div></div>`;
+}
+function blockedRowsHTML() {
+  const B = S.blocked;
+  if (!B.data) return '<div class="empty">读取中…</div>';
+  const rows = blockedRows();
+  if (rows.length) return rows.map(blockedRowHTML).join('');
+  if (!B.data.rows.length) return '<div class="empty">还没有记录。之后被拒的连接会出现在这里。</div>';
+  return `<div class="empty">${B.q.trim() ? '最近被拒的连接里没有匹配的。' : '最近没有名单或未收录拒掉的连接。'}</div>`;
+}
+function blockedHTML() {
+  const B = S.blocked;
+  const stopped = B.data && B.data.watching === false;
+  return `<div class="phead"><h1>刚拦下的</h1>${helpBtn()}<span class="muted" style="font-size:13px">网站或功能坏了，先在这里找</span>
+      <span class="grow"></span>
+      <div class="seg" role="group" aria-label="视图">${BLOCKED_VIEWS.map(([k, l]) => `<button class="${B.view === k ? 'on' : ''}" data-act="k-view" data-k="${k}">${l}</button>`).join('')}</div>
+      <input class="fld" id="k-q" type="search" placeholder="按域名或程序查" aria-label="按域名或程序查" value="${esc(B.q)}"></div>
+    ${stopped ? '<div class="stopped">采集任务 ClashVerge-LeakScan 没在运行，这里不会有新记录。</div>' : ''}
+    <div class="list">${blockedRowsHTML()}</div>
+    ${resultHTML(B.result, 'blocked')}`;
+}
+async function blockedAllow(host, cat) {
+  const B = S.blocked;
+  if (B.busy) return;
+  B.busy = host; render();
+  try {
+    const r = await api('/api/blocked/allow', { host, cat });
+    B.result = [...r.notes, reactivateNote()];
+  } finally { B.busy = null; render(); }
+  await afterWrite();
+}
+
 // ---------------- 地域放行 ----------------
 async function loadRouted() {
   const R = S.routed;
@@ -788,6 +859,18 @@ function auditHTML() {
 
 // ---------------- 说明（每页页头的「说明」按钮）----------------
 const HELP = {
+  blocked: { title: '拦截：这页是做什么的', html: `
+<h3>什么时候来</h3>
+<p>某个网站打不开、某个功能突然坏了。这里列出最近被内核拒掉的连接，新的在前；照着出问题的时间找，或按域名、程序名查。</p>
+<h3>来源</h3>
+<dl><dt>名单</dt><dd>拉黑规则集里由服务端并入的上游名单拒的，不进待审。误拦时点「走代理」或「直连」：写进归类规则，名单里盖住它的条目随之去掉。</dd>
+<dt>未收录</dt><dd>没有规则认领，被最后的 <code>MATCH,REJECT</code> 拒掉；到待审里归类。</dd>
+<dt>手工拉黑</dt><dd>你自己归为拉黑的；要改到规则页。默认视图不显示。</dd>
+<dt>内置清单</dt><dd>内核自带分类（如 <code>category-ads-all</code>）拒的，排在归类规则之前，归类解不开。默认视图不显示。</dd>
+<dt>已放行</dt><dd>已经归为代理或直连，内核还没取到新规则。</dd></dl>
+<h3>多久生效</h3>
+<p>提交后等规则服务上线，一般一两分钟，之后自动让内核重新取。然后回到出问题的页面刷新。</p>
+<p>同一域名与规则只列一行，保留最近 300 行，几秒更新一次。</p>` },
   pending: { title: '漏网待审：这页是做什么的', html: `
 <h3>这页是什么</h3>
 <p>Clash 的规则最后一条是 <code>MATCH,REJECT</code>：前面所有规则都没认领的连接，一律拒绝。这是白名单式的策略——没见过的网站默认不通。</p>
@@ -870,6 +953,7 @@ document.addEventListener('input', (e) => {
     if (S.routed.view === 'sus' || S.routed.view === 'dir') renderList();     // 这两个视图在本页过滤，不用重新取
     else { clearTimeout(qTimer); qTimer = setTimeout(() => guard(async () => { S.routed.list = await api('/api/routed?' + new URLSearchParams({ bucket: S.routed.view, q: S.routed.q, limit: '300' })); renderList(); }), 200); }
   } else if (e.target.id === 'u-q') { S.rules.q = e.target.value; renderList(); }
+  else if (e.target.id === 'k-q') { S.blocked.q = e.target.value; renderList(); }
   else if (e.target.id === 'u-new') S.rules.draft = e.target.value;
 });
 document.addEventListener('submit', (e) => {
@@ -916,6 +1000,8 @@ document.addEventListener('click', (e) => {
   else if (a === 'p-ig-toggle') { P.igOpen = !P.igOpen; render(); }
   else if (a === 'p-unignore') guard(() => pendingUnignore(h));
   else if (a === 'p-apply') guard(pendingApply);
+  else if (a === 'k-view') { S.blocked.view = k; render(); }
+  else if (a === 'k-allow') guard(() => blockedAllow(h, k));
   else if (a === 'r-view') { R.view = k; R.focus = null; R.list = null; render(); guard(loadRouted); }
   else if (a === 'r-mark') routedMark(h, k);
   else if (a === 'd-hidden') { R.dirShowHidden = !R.dirShowHidden; render(); }

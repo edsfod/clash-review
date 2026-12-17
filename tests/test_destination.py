@@ -192,6 +192,45 @@ class RuleService(unittest.TestCase):
         self.assertIn("条目数一致", changed[0]["kernel"])
         self.assertEqual(ctx.dest.pending(), [])
 
+    def test_settle_also_refreshes_sets_with_extra_entries(self):
+        self.srv.extra["common-reject"] = 5                    # 名单并在拉黑规则集里：放行后它也变了
+        ctx = self.fx.ctx(); cr.promote(ctx, {"proxy": ["new.example.com"]})
+        self.srv.deploy = "live"
+        with FakeCore({"common-proxy": 2, "common-reject": 6}, {}):
+            changed = ctx.dest.settle()
+        self.assertEqual(sorted(p for _, p in self.put), ["/providers/rules/common-proxy", "/providers/rules/common-reject"])
+        self.assertIn("条目数一致", changed[0]["kernel"])
+
+    def test_blocked_rows_tell_where_a_reject_came_from(self):
+        self.srv.sets["common-reject"] = ["+.manual.example"]
+        self.srv.sets["common-proxy"] = ["+.allowed.example"]
+        self.srv.extra["common-reject"] = 100
+        ctx = self.fx.ctx()
+        line = lambda host, rule: f"[TCP] 127.0.0.1:5000(app.exe) --> {host}:443 match {rule} using REJECT"
+        recent = {}
+        for n, (host, rule) in enumerate([("a.manual.example", "RuleSet(common-reject)"), ("t.listed.example", "RuleSet(common-reject)"),
+                                          ("new.example", "Match"), ("ads.example", "GeoSite(category-ads-all)"),
+                                          ("x.allowed.example", "RuleSet(common-reject)")]):
+            self.assertTrue(cr.note_recent(recent, line(host, rule), f"2026-01-01 00:00:0{n}.000"))
+        self.assertFalse(cr.note_recent(recent, "[TCP] 127.0.0.1:5000 --> ok.example:443 match Match using DIRECT", "2026-01-01 00:00:09.000"))
+        cr.note_recent(recent, line("t.listed.example", "RuleSet(common-reject)"), "2026-01-01 00:01:00.000")
+        cr.save_recent(ctx, recent)
+        rows = cr.blocked_rows(ctx)
+        self.assertEqual(rows[0]["host"], "t.listed.example")           # 新的在前
+        self.assertEqual((rows[0]["count"], rows[0]["proc"]), (2, "app.exe"))
+        self.assertEqual({r["host"]: r["source"] for r in rows},
+                         {"a.manual.example": "rule", "t.listed.example": "list", "new.example": "unlisted",
+                          "ads.example": "builtin", "x.allowed.example": "allowed"})
+
+    def test_web_allow_writes_the_service(self):
+        import clash_review_web as web
+        ctx = self.fx.ctx()
+        notes = web.api_blocked_allow(ctx, {"host": "t.listed.example", "cat": "proxy"})["notes"]
+        self.assertEqual(self.srv.posts[0]["ops"], [{"op": "add", "ruleset": "common-proxy", "entry": "+.t.listed.example"}])
+        self.assertTrue(any(n["k"] == "写入" for n in notes))
+        for bad in ({"host": "t.listed.example", "cat": "reject"}, {"host": "not a host", "cat": "proxy"}, {}):
+            with self.assertRaises(web.ApiError): web.api_blocked_allow(ctx, bad)
+
     def test_failed_commit_rechecked_until_live(self):
         ctx = self.fx.ctx(); cr.promote(ctx, {"proxy": ["new.example.com"]})
         self.srv.deploy = "failed"

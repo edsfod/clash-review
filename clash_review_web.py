@@ -140,6 +140,25 @@ def api_unignore(ctx, body):
     back = cr.unignore_pending(ctx, hosts)
     return {"notes": [{"k": "放回", "cat": "", "t": f"{h}（回到待审，可重新归类）"} for h in back]}
 
+def api_blocked(ctx, q):
+    """最近被拒的连接（watch 记的），新的在前；watching 为 False 时记录不会再更新。"""
+    return {"rows": cr.blocked_rows(ctx), "watching": cr._watch_running(ctx)}
+
+def api_blocked_allow(ctx, body):
+    """“拦截”页的放行：归为代理或直连。名单拦下的靠这个解除，写法与待审里归类相同。"""
+    host = body.get("host"); cat = body.get("cat")
+    if cat not in ("proxy", "direct"): raise ApiError("只能放行为代理或直连")
+    if not isinstance(host, str) or not (cr.is_domain(host) or cr.is_ip(host)): raise ApiError("不是域名或 IP")
+    out, _ = cr.promote(ctx, {cat: [host]})
+    notes = []
+    for c, kind, added, ns in out:
+        name = _written_to(ctx, kind, c)
+        notes += [{"k": "写入", "cat": c, "t": f"{name}  {e}"} for e in added]
+        notes += [{"k": "提示", "cat": "", "t": n} for n in ns]
+    if not any(added for _, _, added, _ in out):
+        notes.append({"k": "提示", "cat": "", "t": f"{host} 已经在规则里，没有新增"})
+    return {"notes": notes}
+
 # 人工裁定日志：应用前先取快照（应用后条目就从清单里移除了），连同模型当时的推荐一起记下（见 clash_review「人工裁定日志」）
 def _advice_brief(adv, kind, host):
     a = adv.get(f"{kind}:{host}")
@@ -557,8 +576,8 @@ def api_advice_job(ctx, q):
 GET = {"/api/status": api_status, "/api/pending": api_pending, "/api/suggest": api_suggest,
        "/api/routed": api_routed, "/api/rules": api_rules, "/api/tidy": api_tidy,
        "/api/lists": api_lists, "/api/advice": api_advice, "/api/advice/job": api_advice_job,
-       "/api/todirect": api_todirect, "/api/model": api_model}
-POST = {"/api/pending/apply": api_pending_apply, "/api/pending/unignore": api_unignore,"/api/routed/apply": api_routed_apply, "/api/advice/run": api_advice_run, "/api/todirect/test": api_todirect_test, "/api/export": api_export,
+       "/api/todirect": api_todirect, "/api/model": api_model, "/api/blocked": api_blocked}
+POST = {"/api/pending/apply": api_pending_apply, "/api/blocked/allow": api_blocked_allow,"/api/pending/unignore": api_unignore,"/api/routed/apply": api_routed_apply, "/api/advice/run": api_advice_run, "/api/todirect/test": api_todirect_test, "/api/export": api_export,
         "/api/rules/add": api_rules_add, "/api/rules/delete": api_rules_delete,
         "/api/rules/move": api_rules_move, "/api/tidy/apply": api_tidy_apply, "/api/tidy/merge": api_tidy_merge,
         "/api/model/set": api_model_set, "/api/model/login": api_model_login}
