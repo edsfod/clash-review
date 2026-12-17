@@ -637,7 +637,7 @@ class Destination:
             self.retry_at=time.time()+120; self.last_error=str(e)
             return snap and dict(snap, stale=str(e))
         snap={"time": time.time(), "head": headers.get("x-head", ""), "expires": headers.get("x-credential-expires", ""),
-              "sets": [{k: s.get(k) for k in ("id", "path", "version", "behavior", "entries", "layer", "category")} for s in js]}
+              "sets": [{k: s.get(k) for k in ("id", "path", "version", "behavior", "entries", "extra", "layer", "category")} for s in js]}
         try: self.update(lambda d: d.update(snapshot=snap))
         except OSError: pass       # 缓存写不进去（含锁超时）：这次照用取到的内容，下次再取
         return snap
@@ -2324,7 +2324,9 @@ def status_data(ctx, live=False):
         name=rs["name"]; path=rs["path"]
         got=ctx.dest.items_for(rs) if ctx.dest else None      # 规则服务的规则集：比的是服务端的条目，不是本地缓存
         items, err = got if got is not None else read_set(rs)
-        if got is not None: raw=max(1, len(items))            # 空清单在文件里是一条占位，内核也算一条
+        if got is not None:
+            # 空清单在文件里是一条占位，内核也算一条；extra 是服务端发布时另外并入、不能编辑的条数
+            raw=max(1, len(items))+int(ctx.dest.match(rs["url"], ctx.dest.snapshot()).get("extra") or 0)
         else: raw=len(load_payload(path)) if not err and rs["format"]=="yaml" else len(items)     # 与内核比对的条数含占位
         mt=datetime.datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M:%S") if path and os.path.exists(path) else ""
         s={"name":name, "kind":rs["kind"], "cat":rs["cat"], "count":None if err else raw, "mtime":mt, "core_count":None,

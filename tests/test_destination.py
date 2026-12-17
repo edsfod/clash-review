@@ -21,6 +21,7 @@ class FakeService(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.sets = {i: [] for i in SERVER_SETS}
         self.sets["common-proxy"] = ["+.iptoasn.com"]
+        self.extra = {}                             # 规则集里服务端另外并入的条数
         self.key = "k" * 40; self.reject_422 = False; self.deploy = "pending"; self.posts = []; self.n = 0
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -52,7 +53,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/api/v1/rulesets"):
             rows = [{"id": i, "path": f"{i}.yaml", "version": srv.version(i), "behavior": "ipcidr" if i.endswith("-ip") else "domain",
                      "layer": i.split("-")[0], "category": i.split("-")[1],
-                     "count": len(e), **({"entries": list(e)} if "entries=1" in self.path else {})} for i, e in srv.sets.items()]
+                     "count": len(e), **({"entries": list(e)} if "entries=1" in self.path else {}),
+                     **({"extra": srv.extra[i]} if i in srv.extra else {})} for i, e in srv.sets.items()]
             return self.reply(200, rows, {"x-head": "a" * 40, "x-credential-expires": "2099-01-01 00:00:00 UTC"})
         if self.path.startswith("/api/v1/deployments/"):
             return self.reply(200, {"state": srv.deploy, "deployed": "b" * 40})
@@ -264,6 +266,17 @@ class RuleService(unittest.TestCase):
         missing = [b for b in d["bad"] if "Clash 配置里没有对应" in b]           # Fixture 里没有 common-direct-ip 等
         self.assertTrue(any("common-direct-ip" in b for b in missing))
         self.assertFalse(any("按默认名猜的" in b for b in d["bad"]))
+
+    def test_status_counts_extra_entries(self):
+        self.srv.sets["common-reject"] = ["+.a.example"]
+        self.srv.extra["common-reject"] = 5
+        state = lambda ctx, n: {s["name"]: s["state"] for s in cr.status_data(ctx)["sets"]}[n]
+        ctx = self.fx.ctx()
+        counts = {s["name"]: 1 for s in ctx.sets}
+        with FakeCore({**counts, "common-reject": 6}, {}):
+            self.assertEqual(state(ctx, "common-reject"), "ok")          # 1 条可编辑 + 5 条并入
+        with FakeCore(counts, {}):
+            self.assertEqual(state(ctx, "common-reject"), "differ")      # 内核还没取到带并入的那一版
 
     def test_routes_follow_clash_provider_proxy(self):
         # Fixture 的 http 规则集在 rules.example 上、写了 proxy: 节点选择：同一主机的服务先经本机代理

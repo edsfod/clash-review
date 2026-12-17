@@ -54,7 +54,7 @@
 
 | 请求 | 作用 | 返回 |
 |---|---|---|
-| `GET {endpoint}/rulesets` | 列出凭据能写的规则集。加 `?entries=1` 同时返回条目 | `[{"id", "behavior": "domain" \| "ipcidr", "path", "version", "count"[, "entries"]}]`。`path` 是读取网址的结尾部分，clash-review 用「网址以它结尾」找到 Clash 里对应的规则集，这样网址里带的设备密钥不必写进设置 |
+| `GET {endpoint}/rulesets` | 列出凭据能写的规则集。加 `?entries=1` 同时返回条目 | `[{"id", "behavior": "domain" \| "ipcidr", "path", "version", "count"[, "entries"]}]`。`path` 是读取网址的结尾部分，clash-review 用「网址以它结尾」找到 Clash 里对应的规则集，这样网址里带的设备密钥不必写进设置。可选的 `extra`：发布出去的那份规则里另外并入、不能经本接口编辑的条数（例如上游拦截名单），`status` 与内核比条数时加上 |
 | `GET {endpoint}/rulesets/{id}` | 读一个规则集 | `{"version", "entries": [...]}` |
 | `POST {endpoint}/changes` | 提交一批改动，**整批原子**：要么全部生效，要么都不生效 | 见下 |
 | `GET {endpoint}/deployments/{ref}` | 查一次提交是否已上线 | `{"state": "pending" \| "live" \| "failed"}` |
